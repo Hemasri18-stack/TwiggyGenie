@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from app.models.commerce import Cart, Order
 from app.services.commerce import CommerceError, OrderAuthorizationService, add_item, cart_view, haversine_km, place_order, transition_order
+from conftest import bearer_headers
 
 
 def test_restaurant_and_dish_search(client):
@@ -22,28 +23,32 @@ def test_allergen_filter_excludes_unknown_metadata(client):
 
 
 def test_cart_decimal_total_and_user_isolation(client):
-    headers = {"X-User-ID": "alice"}
+    headers = bearer_headers(client)
+    bob_headers = bearer_headers(client)
     response = client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D2", "quantity": 2})
     assert response.status_code == 200
     assert response.json()["subtotal"] == "241.00"
-    bob = client.get("/api/v1/cart", headers={"X-User-ID": "bob"})
+    bob = client.get("/api/v1/cart", headers=bob_headers)
     assert bob.json()["items"] == []
+    assert client.post("/api/v1/cart/items", headers=bob_headers,
+                       json={"dish_id": "D1", "quantity": 1}).status_code == 200
+    assert client.get("/api/v1/cart", headers=headers).json()["items"][0]["dish_id"] == "D2"
 
 
 def test_cart_rejects_closed_and_cross_restaurant(client):
-    headers = {"X-User-ID": "alice"}
+    headers = bearer_headers(client)
     assert client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D1", "quantity": 1}).status_code == 200
     assert client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D3", "quantity": 1}).status_code == 409
 
 
 def test_invalid_quantity_and_dish_errors(client):
-    headers = {"X-User-ID": "alice"}
+    headers = bearer_headers(client)
     assert client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D1", "quantity": 0}).status_code == 422
     assert client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "bad", "quantity": 1}).status_code == 404
 
 
 def test_preview_and_eta(client):
-    headers = {"X-User-ID": "alice"}
+    headers = bearer_headers(client)
     client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D1", "quantity": 2})
     response = client.post("/api/v1/orders/preview", headers=headers, json={"lat": 18.53, "lng": 73.86})
     assert response.status_code == 200

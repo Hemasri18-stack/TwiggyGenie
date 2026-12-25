@@ -12,7 +12,7 @@
 
 ## Current assignment
 
-Part 1 is IN_PROGRESS at 35%. Workspace baseline and dataset audit are complete; the first backend implementation and tests are written but not executable because `.venv` references a missing base Python installation.
+Part 1 and Part 2 are IN_PROGRESS. User supplied verification (2026-12-25): Python 3.11.3 environment, installed dependencies and pip check, 12 backend tests, health/API smoke checks, and 120 restaurant / 3,000 dish import. This execution context could not start `.venv`; no local rerun is claimed. New implementation and tests below are unverified.
 
 ## Initial baseline
 
@@ -41,8 +41,8 @@ Part 1 is IN_PROGRESS at 35%. Workspace baseline and dataset audit are complete;
 
 ## Blockers
 
-- `.venv` exists but is broken: its `pyvenv.cfg` points to missing `C:\Users\Hemasri.S\AppData\Local\Programs\Python\Python311\python.exe`. Running `.venv\Scripts\python.exe --version` prints `No Python at ...`.
-- Dependencies are not installed in `.venv`; test suite and server have not run.
+- Current tool execution cannot start `.venv` (reports “No Python at …”), despite the user independently verifying it works in Windows CMD. Do not modify the environment.
+- Newly added MCP SDK dependency and Streamable HTTP wiring require runtime verification.
 - Original ZIP is not present, although the extracted dataset files are available and audited.
 
 ## Decisions
@@ -91,4 +91,4 @@ Part 1 is IN_PROGRESS at 35%. Workspace baseline and dataset audit are complete;
 
 ## Next action
 
-- Repair/recreate `.venv` with a working Python 3.11+ interpreter, install `backend/requirements.txt`, run seed and pytest, and resolve all failures.
+- From `backend/`, install updated requirements and run the complete test suite; address MCP SDK compatibility and transport/auth integration findings before claiming Part 2 complete.

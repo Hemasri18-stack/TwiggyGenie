@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     app_env: str = "development"
     database_url: str = "sqlite:///./twiggy.db"
     dev_auth_enabled: bool = False
+    token_signing_secret: str = ""
+    token_ttl_seconds: int = 3600
+    order_confirmation_ttl_seconds: int = 300
     cors_origins: str = ""
     travel_speed_kmh: float = 20.0
     travel_buffer_minutes: int = 5

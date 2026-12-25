@@ -5,6 +5,17 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class EvalTokenRequest(BaseModel):
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"]
+    allergens: list[str] = Field(default_factory=list, max_length=50)
+    city: str = Field(min_length=1, max_length=100)
+    budget: int = Field(ge=0, le=100000)
+
+
+class EvalTokenResponse(BaseModel):
+    token: str
+
+
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -76,6 +87,7 @@ class DeliveryLocation(BaseModel):
 class OrderCreate(BaseModel):
     delivery: DeliveryLocation | None = None
     idempotency_key: str | None = Field(default=None, max_length=100)
+    confirmation_id: str = Field(min_length=32, max_length=100)
 
 
 class OrderLine(BaseModel):

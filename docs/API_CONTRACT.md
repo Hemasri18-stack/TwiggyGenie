@@ -1,6 +1,6 @@
 # API Contract
 
-Base path: `/api/v1`. Requests and responses use JSON. Pagination responses are `{items,total,limit,offset}`. Error responses are FastAPI validation errors or `{ "detail": "..." }` from HTTP exceptions. Catalog routes are public. Commerce routes require trusted identity in production; the current development adapter accepts `X-User-ID` only when `APP_ENV=development` and `DEV_AUTH_ENABLED=true`. There is no `/api/eval/token` endpoint; Part 2 owns it.
+Commerce base path: `/api/v1`; evaluation token endpoint: `POST /api/eval/token`, accepting `{diet,allergens,city,budget}` and returning `{token}`. Diet is veg/jain/eggetarian/nonveg. The endpoint returns a fresh signed bearer token when a 32-byte signing secret is configured. All commerce routes require `Authorization: Bearer <token>`; `X-User-ID` is never trusted.
 
 ## Catalog
 
@@ -26,8 +26,8 @@ Base path: `/api/v1`. Requests and responses use JSON. Pagination responses are 
 
 | Method and path | Body | Response and errors |
 |---|---|---|
-| POST `/orders/preview` | Optional `{ "lat": 12.9, "lng": 77.6 }` | Restaurant, lines, subtotal, fees, total, prep/travel/overall ETA; 409 empty cart/unavailable restaurant |
-| POST `/orders` | Optional delivery plus `idempotency_key` | Order snapshot, lifecycle and ETA; 503 until Part 4 authorization hook is configured; 409 unavailable/empty cart |
+| POST `/orders/preview` | Optional `{ "lat": 12.9, "lng": 77.6 }` | Preview plus short-lived `confirmation_id`; 409 empty cart/unavailable restaurant |
+| POST `/orders` | `confirmation_id`, optional delivery and `idempotency_key` | Order snapshot; 503 until Part 4 authorization hook is configured; confirmation is user/cart/delivery bound, expiring, and single use |
 | GET `/orders` | None | Current user's orders |
 | GET `/orders/{order_id}` | None | User-scoped order and history; 404 absent or other owner |
 | POST `/orders/{order_id}/cancel` | None | Cancelled order if current status is PLACED or ACCEPTED; 404 owner mismatch; 409 invalid transition |
@@ -42,4 +42,4 @@ Content-Type: application/json
 {"dish_id":"D0001","quantity":2}
 ```
 
-The `X-User-ID` header is a development-only stand-in and is rejected unless both development settings enable it. It is not production authentication. The order authorization service intentionally rejects placement until Part 4 provides a real policy implementation.
+Order placement additionally requires a valid preview confirmation. The order authorization service intentionally rejects placement until Part 4 provides a real policy implementation.

@@ -2,7 +2,7 @@
 
 ## Current state
 
-Backend code and test cases have been created, but execution is blocked by a stale virtual environment. `.venv/pyvenv.cfg` points at `C:\Users\Hemasri.S\AppData\Local\Programs\Python\Python311\python.exe`; running the requested venv interpreter reports `No Python at ...`. The extracted user-provided dataset is present at `twiggy_genie_v1/` and has been audited; original ZIP is absent. See [PROJECT_STATUS.md](PROJECT_STATUS.md) and [docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md).
+User independently verified Python 3.11.3, dependency installation, 12 passing baseline tests, successful health/catalog checks, and 120/3,000 imported rows. This assistant's tool context cannot launch `.venv`; it was not modified. New Part 1/2 changes and tests remain unverified. Dataset source remains unchanged.
 
 ## Planned integration boundaries
 
@@ -16,9 +16,8 @@ Install Python 3.11+ at the location recorded in `.venv/pyvenv.cfg`, or recreate
 
 ## Exact next steps
 
-1. Repair/recreate the Python virtual environment and install dependencies.
-2. Run the importer twice and inspect the generated report/database counts.
-3. Run the full test suite and fix any failures.
-4. Run the API locally and validate its OpenAPI routes.
-5. Add Alembic migrations and concurrency/idempotency tests before persistent deployment.
-6. Integrate Part 2 identity and Part 4 order authorization through the documented dependency hooks.
+1. From `backend/`, install the added `mcp` dependency and run the full suite.
+2. Fix runtime failures in MCP SDK imports, Context request access, and Streamable HTTP auth/session behavior.
+3. Run an MCP client integration against `/mcp`, including missing/invalid bearer tests and discovery of exactly eight tools.
+4. Verify confirmation replay, expiry, cross-user use, cart mutation, and authorization-denied order persistence.
+5. Part 4 must provide a real `OrderAuthorizationService`; placement intentionally remains denied meanwhile.

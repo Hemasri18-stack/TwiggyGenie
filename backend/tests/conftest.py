@@ -3,6 +3,7 @@ import os
 os.environ["APP_ENV"] = "development"
 os.environ["DEV_AUTH_ENABLED"] = "true"
 os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["TOKEN_SIGNING_SECRET"] = "test-only-secret-which-is-at-least-32-bytes-long"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,8 +13,16 @@ from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
 from app.database.session import get_db
-from app.main import app
+from app.main import create_app
 from app.models import Dish, Restaurant
+
+
+def bearer_headers(client, city="Bengaluru"):
+    response = client.post("/api/eval/token", json={
+        "diet": "veg", "allergens": [], "city": city, "budget": 500,
+    })
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['token']}"}
 
 
 @pytest.fixture
@@ -44,7 +53,13 @@ def client(session_factory):
     def override_db():
         with session_factory() as session:
             yield session
+    app = create_app()
     app.dependency_overrides[get_db] = override_db
+    from app.database.session import SessionLocal
+    previous = SessionLocal.kw.get("bind")
+    SessionLocal.configure(bind=session_factory.kw["bind"])
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+    if previous is not None:
+        SessionLocal.configure(bind=previous)

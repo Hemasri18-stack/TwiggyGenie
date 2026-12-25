@@ -1,17 +1,24 @@
 from decimal import Decimal
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
 from math import asin, cos, radians, sin, sqrt, ceil
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.catalog import Dish, Restaurant
-from app.models.commerce import Cart, CartItem, Order, OrderItem, OrderStatusHistory
+from app.models.commerce import Cart, CartItem, Order, OrderConfirmation, OrderItem, OrderStatusHistory
 
 ZERO = Decimal("0.00")
 TRANSITIONS = {"PLACED": {"ACCEPTED", "CANCELLED"}, "ACCEPTED": {"PREPARING", "CANCELLED"},
                "PREPARING": {"OUT_FOR_DELIVERY"}, "OUT_FOR_DELIVERY": {"DELIVERED"},
                "DELIVERED": set(), "CANCELLED": set()}
+
+# No-op in production; tests replace this with a barrier to align independent workers.
+_before_confirmation_consume_update = lambda: None
 
 
 class CommerceError(Exception):
@@ -116,6 +123,77 @@ def preview(session: Session, user_id: str, delivery: dict | None, speed_kmh: fl
         travel = ceil(distance / speed_kmh * 60) + buffer
     view.update({"restaurant": restaurant, "prep_minutes": prep, "travel_minutes": travel, "eta_minutes": prep + travel})
     return view
+
+
+def cart_snapshot(session: Session, user_id: str, delivery: dict | None, speed_kmh: float, buffer: int) -> tuple[dict, str]:
+    data = preview(session, user_id, delivery, speed_kmh, buffer)
+    normalized = {"restaurant_id": data["restaurant_id"], "items": sorted(data["items"], key=lambda x: x["dish_id"]),
+                  "subtotal": data["subtotal"], "fees": data["fees"], "total": data["total"],
+                  "prep_minutes": data["prep_minutes"], "travel_minutes": data["travel_minutes"],
+                  "eta_minutes": data["eta_minutes"], "delivery": delivery}
+    digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return data, digest
+
+
+def create_confirmation(session: Session, user_id: str, delivery: dict | None, speed_kmh: float, buffer: int,
+                        ttl_seconds: int) -> tuple[dict, str]:
+    from secrets import token_urlsafe
+    data, digest = cart_snapshot(session, user_id, delivery, speed_kmh, buffer)
+    confirmation_id = token_urlsafe(32)
+    session.add(OrderConfirmation(id=confirmation_id, user_id=user_id, snapshot_hash=digest,
+                                  delivery_json=json.dumps(delivery, sort_keys=True),
+                                  expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)))
+    session.flush()
+    return data, confirmation_id
+
+
+def consume_confirmation(session: Session, user_id: str, confirmation_id: str, delivery: dict | None,
+                         speed_kmh: float, buffer: int) -> dict:
+    confirmation = session.get(OrderConfirmation, confirmation_id)
+    if confirmation is None or confirmation.user_id != user_id or confirmation.used:
+        raise CommerceError("Order confirmation is invalid.", 409)
+    expires = confirmation.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires <= datetime.now(timezone.utc):
+        raise CommerceError("Order confirmation has expired.", 409)
+    data, digest = cart_snapshot(session, user_id, delivery, speed_kmh, buffer)
+    if digest != confirmation.snapshot_hash or json.dumps(delivery, sort_keys=True) != confirmation.delivery_json:
+        raise CommerceError("Cart or delivery details changed after confirmation.", 409)
+    # The conditional UPDATE is the single-use gate. Concurrent transactions may
+    # both validate the snapshot, but only one can change used=False to True.
+    _before_confirmation_consume_update()
+    try:
+        result = session.execute(
+            update(OrderConfirmation)
+            .where(OrderConfirmation.id == confirmation_id,
+                   OrderConfirmation.user_id == user_id,
+                   OrderConfirmation.used.is_(False),
+                   OrderConfirmation.expires_at > datetime.now(timezone.utc),
+                   OrderConfirmation.snapshot_hash == digest,
+                   OrderConfirmation.delivery_json == json.dumps(delivery, sort_keys=True))
+            .values(used=True)
+            # SQLite returns naive DateTime values; keep this conditional predicate SQL-side.
+            .execution_options(synchronize_session=False)
+        )
+    except OperationalError as exc:
+        # SQLite WAL can reject a reader-to-writer upgrade with SQLITE_BUSY_SNAPSHOT.
+        # Convert only a confirmed lost race into replay rejection; unrelated DB errors
+        # (and lock errors without a committed winner) remain visible to the caller.
+        session.rollback()
+        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            raise
+        already_used = session.scalar(
+            select(OrderConfirmation.used).where(OrderConfirmation.id == confirmation_id,
+                                                  OrderConfirmation.user_id == user_id)
+        )
+        if already_used is True:
+            raise CommerceError("Order confirmation is invalid, expired, or already used.", 409) from exc
+        raise
+    if result.rowcount != 1:
+        raise CommerceError("Order confirmation is invalid, expired, or already used.", 409)
+    session.flush()
+    return data
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

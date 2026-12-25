@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
@@ -76,6 +76,16 @@ class OrderStatusHistory(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     order: Mapped[Order] = relationship(back_populates="history")
+
+
+class OrderConfirmation(Base):
+    __tablename__ = "order_confirmations"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    delivery_json: Mapped[str] = mapped_column(String(500), nullable=False, default="null")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 from app.models.catalog import Dish

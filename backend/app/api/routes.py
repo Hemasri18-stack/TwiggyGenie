@@ -7,10 +7,18 @@ from app.core.config import get_settings
 from app.database.session import get_db
 from app.models.catalog import Dish, Restaurant
 from app.models.commerce import Order
-from app.schemas import AddCartItem, DeliveryLocation, OrderCreate, QuantityUpdate
+from app.schemas import AddCartItem, DeliveryLocation, EvalTokenRequest, EvalTokenResponse, OrderCreate, QuantityUpdate
+from app.services.identity import issue_token
 from app.services import catalog, commerce
 
 router = APIRouter(prefix="/api/v1")
+eval_router = APIRouter()
+
+
+@eval_router.post("/api/eval/token", response_model=EvalTokenResponse)
+def eval_token(body: EvalTokenRequest):
+    token, _ = issue_token(body.model_dump())
+    return {"token": token}
 
 
 @router.get("/restaurants")
@@ -110,9 +118,11 @@ def clear_cart(user_id: str = Depends(current_user_id), db: Session = Depends(ge
 def order_preview(body: DeliveryLocation | None = None, user_id: str = Depends(current_user_id), db: Session = Depends(get_db)):
     settings = get_settings()
     try:
-        data = commerce.preview(db, user_id, body.model_dump() if body else None,
-                                settings.travel_speed_kmh, settings.travel_buffer_minutes)
+        data, confirmation_id = commerce.create_confirmation(db, user_id, body.model_dump() if body else None,
+                                settings.travel_speed_kmh, settings.travel_buffer_minutes,
+                                settings.order_confirmation_ttl_seconds)
         db.commit()
+        data["confirmation_id"] = confirmation_id
         return data
     except commerce.CommerceError as exc:
         raise HTTPException(exc.status_code, exc.detail)
@@ -124,7 +134,10 @@ def place_order(body: OrderCreate, user_id: str = Depends(current_user_id),
                 db: Session = Depends(get_db)):
     settings = get_settings()
     try:
-        order = commerce.place_order(db, user_id, body.delivery.model_dump() if body.delivery else None,
+        delivery = body.delivery.model_dump() if body.delivery else None
+        commerce.consume_confirmation(db, user_id, body.confirmation_id, delivery,
+                                     settings.travel_speed_kmh, settings.travel_buffer_minutes)
+        order = commerce.place_order(db, user_id, delivery,
                                      settings.travel_speed_kmh, settings.travel_buffer_minutes,
                                      authorization, body.idempotency_key)
         db.commit()
