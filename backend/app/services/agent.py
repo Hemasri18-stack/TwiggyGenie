@@ -158,8 +158,13 @@ class GroqProvider:
             raise AgentError("Genie model request timed out.", 504, error_class="timeout") from exc
         except httpx.HTTPStatusError as exc:
             request_id = exc.response.headers.get("x-request-id", "unavailable")
-            logger.warning("Groq request failed (status=%s, request_id=%s)",
-                           exc.response.status_code, request_id)
+            detail = exc.response.text[:1500]
+            logger.warning(
+                "Groq request failed (status=%s, request_id=%s, provider_detail=%s)",
+                 exc.response.status_code,
+                 request_id,
+                 detail,
+    )
             err_cls = "server_error" if exc.response.status_code >= 500 else "provider_error"
             raise AgentError("Genie model request failed.", 502, error_class=err_cls) from exc
         except httpx.HTTPError as exc:
