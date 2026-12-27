@@ -2,6 +2,8 @@ import socket
 import threading
 import time
 import os
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -255,6 +257,83 @@ async def test_failed_turn_rolls_back_conversation_history():
         await agent.send_message(session.id, "alice", "fake-token", "find dosa")
     assert err.value.status_code == 429
     assert session.messages == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool_name", "error_payload"),
+    [
+        ("add_to_cart", {"items": [{"dish_id": "ERROR"}], "restaurant_id": "ERROR"}),
+        ("view_cart", {"items": [{"dish_id": "ERROR"}], "restaurant_id": "ERROR"}),
+        ("get_menu", {"items": [{"id": "ERROR"}]}),
+        ("preview_order", {"confirmation_id": "e" * 32, "items": [{"dish_id": "ERROR"}]}),
+    ],
+)
+async def test_failed_mcp_structured_results_preserve_conversation_state(tool_name, error_payload):
+    class ErrorProvider:
+        def __init__(self):
+            self.normal_calls = 0
+
+        async def complete(self, messages, tools):
+            if len(tools) == 1 and tools[0]["function"]["name"].startswith("submit_"):
+                name = tools[0]["function"]["name"]
+                if name == "submit_intent_result":
+                    result = {"actions": ["general"], "needs_clarification": False}
+                elif name == "submit_constraint_result":
+                    result = {"request_constraints": {}, "conflicts_with_verified_profile": []}
+                else:
+                    result = {}
+                return ProviderReply("", [ProviderToolCall("structured", name, result)])
+            self.normal_calls += 1
+            if self.normal_calls == 1:
+                arguments = {"dish_id": "D1", "quantity": 1} if tool_name == "add_to_cart" else {}
+                return ProviderReply("", [ProviderToolCall("failed-call", tool_name, arguments)])
+            return ProviderReply("The requested operation failed.")
+
+    class ErrorMCP:
+        async def call_tool(self, name, arguments):
+            return SimpleNamespace(
+                isError=True,
+                structuredContent=error_payload,
+                content=[],
+            )
+
+    provider = ErrorProvider()
+    agent = GenieAgent(Settings(groq_api_key="x", groq_model="m"), provider=provider)
+    session = agent.create_session("alice", {
+        "diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500,
+    })
+    original_cart = {"restaurant_id": "R1", "items": [{"dish_id": "D1", "quantity": 1}]}
+    original_preview = {"confirmation_id": "c" * 32, "items": [{"dish_id": "D1"}]}
+    session.cart = dict(original_cart)
+    session.preview = dict(original_preview)
+    session.pending_confirmation_id = "c" * 32
+    session.state.current_cart_snapshot = dict(original_cart)
+    session.state.current_preview = dict(original_preview)
+    session.state.confirmation_status = "pending"
+    session.state.candidate_dishes = [{"id": "D1", "allergens": []}]
+    session.state.discovered_restaurants = [{"id": "R1", "name": "Original"}]
+
+    tools = [
+        SimpleNamespace(name=tool_name, description="mock", inputSchema={"type": "object"}),
+    ]
+
+    @asynccontextmanager
+    async def fake_mcp_session(bearer_token):
+        yield ErrorMCP(), tools
+
+    agent._mcp_session = fake_mcp_session
+    result = await agent.send_message(session.id, "alice", "fake-token", f"try {tool_name}")
+
+    assert result["trace"][0]["error"]
+    assert session.cart == original_cart
+    assert session.preview == original_preview
+    assert session.pending_confirmation_id == "c" * 32
+    assert session.state.current_cart_snapshot == original_cart
+    assert session.state.current_preview == original_preview
+    assert session.state.confirmation_status == "pending"
+    assert session.state.candidate_dishes == [{"id": "D1", "allergens": []}]
+    assert session.state.discovered_restaurants == [{"id": "R1", "name": "Original"}]
 
 
 def test_unwrap_agent_error_from_exception_group():

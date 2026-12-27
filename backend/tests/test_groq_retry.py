@@ -189,3 +189,64 @@ async def test_non_rate_limit_provider_error_is_not_retried_or_exposed():
     assert error.value.detail == "Genie model request failed."
     assert len(requests) == 1
     assert delays == []
+
+
+@pytest.mark.anyio
+async def test_malformed_tool_call_json_is_bounded_and_controlled():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            400,
+            headers={"x-request-id": "mock-tool-json"},
+            json={"error": {
+                "code": "tool_use_failed",
+                "message": "Failed to parse tool call arguments as JSON",
+            }},
+        )
+
+    provider = GroqProvider(
+        settings(groq_retry_max_attempts=2),
+        transport=httpx.MockTransport(handler),
+        sleep=lambda delay: __import__("asyncio").sleep(0),
+    )
+    with pytest.raises(AgentError) as error:
+        await provider.complete(
+            [{"role": "user", "content": "call a tool"}],
+            [{"type": "function", "function": {"name": "view_cart", "parameters": {"type": "object"}}}],
+        )
+    assert error.value.status_code == 502
+    assert error.value.error_class == "invalid_response"
+    assert len(requests) == 2
+
+
+@pytest.mark.anyio
+async def test_invalid_provider_response_shape_is_controlled():
+    def handler(request):
+        return httpx.Response(200, json={"unexpected": "shape"}, headers={"x-request-id": "mock-payload"})
+
+    provider = GroqProvider(settings(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as error:
+        await provider.complete([{"role": "user", "content": "hello"}], [])
+    assert error.value.status_code == 502
+    assert error.value.error_class == "invalid_response"
+
+
+@pytest.mark.anyio
+async def test_malformed_tool_arguments_return_non_dict_for_backend_guard():
+    def handler(request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {
+                "content": "",
+                "tool_calls": [{"id": "call-1", "function": {
+                    "name": "add_to_cart",
+                    "arguments": "{not-json",
+                }}],
+            }}],
+        })
+
+    provider = GroqProvider(settings(), transport=httpx.MockTransport(handler))
+    reply = await provider.complete([{"role": "user", "content": "add dosa"}], [])
+    assert len(reply.tool_calls) == 1
+    assert reply.tool_calls[0].arguments is None

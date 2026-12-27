@@ -230,6 +230,108 @@ class MemoryOutput(BaseModel):
     stored_entries: int = Field(ge=0)
 
 
+DIET_PERMISSIONS: dict[str, frozenset[str]] = {
+    "jain": frozenset({"jain"}),
+    "veg": frozenset({"jain", "veg"}),
+    "eggetarian": frozenset({"jain", "veg", "eggetarian"}),
+    "nonveg": frozenset({"jain", "veg", "eggetarian", "nonveg"}),
+}
+
+_DIET_SYNONYMS: dict[str, str | None] = {
+    "jain": "jain",
+    "jain veg": "jain",
+    "jain friendly": "jain",
+    "veg": "veg",
+    "vegetarian": "veg",
+    "pure veg": "veg",
+    "egg": "eggetarian",
+    "eggetarian": "eggetarian",
+    "ovo vegetarian": "eggetarian",
+    "nonveg": "nonveg",
+    "non veg": "nonveg",
+    "nonvegetarian": "nonveg",
+    "non vegetarian": "nonveg",
+    "none": None,
+    "null": None,
+    "": None,
+}
+
+
+def _normalize_diet(value: Any) -> Any:
+    if not isinstance(value, str):
+        return None
+    key = re.sub(r"[\s_-]+", " ", value.strip().lower())
+    return _DIET_SYNONYMS.get(key)
+
+
+
+def _detect_diet_conflicts(
+    verified: VerifiedProfileConstraints,
+    requested: RequestConstraints,
+) -> list[str]:
+    """
+    Detect whether a request weakens the user's verified dietary restriction.
+
+    Returns stable machine-readable conflict identifiers.
+    """
+    if requested.diet is None:
+        return []
+
+    allowed_verified = DIET_PERMISSIONS.get(verified.diet)
+    allowed_requested = DIET_PERMISSIONS.get(requested.diet)
+    if allowed_verified is None or allowed_requested is None:
+        return ["diet"]
+
+    if not allowed_requested.issubset(allowed_verified):
+        return ["diet"]
+
+    return []
+
+
+
+def _groq_compatible_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Inline $defs/$ref and simplify nullable anyOf branches for Groq tool schemas."""
+    defs = schema.get("$defs", {})
+
+    def resolve(node: Any, seen: frozenset[str] = frozenset()) -> Any:
+        if isinstance(node, list):
+            return [resolve(item, seen) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            name = ref.removeprefix("#/$defs/")
+            if name in defs and name not in seen:
+                merged = dict(defs[name])
+                for k, v in node.items():
+                    if k != "$ref":
+                        merged[k] = v
+                return resolve(merged, seen | {name})
+
+        if "anyOf" in node and isinstance(node["anyOf"], list):
+            branches = [resolve(b, seen) for b in node["anyOf"]]
+            non_null = [b for b in branches if b != {"type": "null"}]
+            has_null = len(non_null) < len(branches)
+            if has_null and len(non_null) == 1 and isinstance(non_null[0], dict):
+                collapsed = dict(non_null[0])
+                t = collapsed.get("type")
+                if isinstance(t, str):
+                    collapsed["type"] = [t, "null"]
+                elif isinstance(t, list) and "null" not in t:
+                    collapsed["type"] = [*t, "null"]
+                if isinstance(collapsed.get("enum"), list) and None not in collapsed["enum"]:
+                    collapsed["enum"] = [*collapsed["enum"], None]
+                for k, v in node.items():
+                    if k != "anyOf":
+                        collapsed[k] = resolve(v, seen)
+                return collapsed
+
+        return {k: resolve(v, seen) for k, v in node.items() if k != "$defs"}
+
+    return resolve(schema)
+
+
 InputT = TypeVar("InputT", bound=BaseModel)
 OutputT = TypeVar("OutputT", bound=BaseModel)
 
@@ -250,6 +352,10 @@ class SpecialistAgent(Generic[InputT, OutputT]):
         self.provider = provider
         self.timeout_seconds = 45.0
 
+    @staticmethod
+    def normalize_output(data: dict[str, Any]) -> dict[str, Any]:
+        return data
+
     async def execute(self, task: AgentTask) -> AgentResult:
         started = time.perf_counter()
         started_at = datetime.now(timezone.utc)
@@ -260,7 +366,7 @@ class SpecialistAgent(Generic[InputT, OutputT]):
                 AgentRole.order_coordinator: "order_coordinator",
             }.get(self.role, self.role.value.removesuffix("Agent").lower())
             name = "submit_" + role_key + "_result"
-            schema = self.output_model.model_json_schema()
+            schema = _groq_compatible_schema(self.output_model.model_json_schema())
             reply = await asyncio.wait_for(self.provider.complete(
                 [{"role": "system", "content": self.instruction},
                  {"role": "user", "content": typed_input.model_dump_json()}],
@@ -269,7 +375,8 @@ class SpecialistAgent(Generic[InputT, OutputT]):
             matching = [call for call in reply.tool_calls if call.name == name]
             if len(matching) != 1 or not isinstance(matching[0].arguments, dict):
                 raise ValueError("Provider did not return exactly one structured specialist result.")
-            output = self.output_model.model_validate(matching[0].arguments)
+            raw_output = self.normalize_output(matching[0].arguments)
+            output = self.output_model.model_validate(raw_output)
             usage = getattr(reply, "usage", None)
             return AgentResult(source_agent=self.role, task_id=task.task_id, status=AgentStatus.completed,
                                output=output.model_dump(mode="json"),
@@ -300,7 +407,33 @@ class ConstraintAgent(SpecialistAgent[ConstraintInput, ConstraintOutput]):
     role = AgentRole.constraint
     capability = Capability.extract_constraints
     input_model, output_model = ConstraintInput, ConstraintOutput
-    instruction = "Extract only constraints explicitly stated in the request. Report conflicts with the provided verified constraints. Never replace or modify verified constraints."
+    instruction = (
+        "Extract only constraints explicitly stated in the user's request. "
+        "For diet, use exactly one of: veg, jain, eggetarian, nonveg, or null. "
+        "Normalize vegetarian to veg and non-vegetarian to nonveg. "
+        "Never output synonyms such as vegetarian or non-vegetarian. "
+        "A request for a more restrictive diet is compatible with a less restrictive "
+        "verified profile. For example, verified nonveg with requested veg is allowed. "
+        "A request that weakens a verified dietary restriction is a conflict. "
+        "A verified jain profile must never be weakened. "
+        "An explicitly requested city is a request-specific destination, not a profile "
+        "conflict. Do not modify the verified profile. "
+        "Return conflicts_with_verified_profile as an empty list unless an actual "
+        "safety restriction would be weakened."
+    )
+
+    @staticmethod
+    def normalize_output(data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            return data
+        raw_constraints = data.get("request_constraints")
+        if not isinstance(raw_constraints, dict) or "diet" not in raw_constraints:
+            return data
+        normalized_constraints = dict(raw_constraints)
+        normalized_constraints["diet"] = _normalize_diet(normalized_constraints.get("diet"))
+        normalized = dict(data)
+        normalized["request_constraints"] = normalized_constraints
+        return normalized
 
 
 class DiscoveryAgent(SpecialistAgent[DiscoveryInput, DiscoveryOutput]):
@@ -791,21 +924,20 @@ class SupervisorAgent:
         constraints = ConstraintOutput.model_validate(results[1].output)
         state.extracted_intent = intent
         state.extracted_request_constraints = constraints.request_constraints
-        state.constraint_conflicts = list(constraints.conflicts_with_verified_profile)
-        requested_diet = constraints.request_constraints.diet
-        allowed_by_profile = {
-            "veg": {"veg"}, "jain": {"veg"},
-            "eggetarian": {"veg", "egg"}, "nonveg": {"veg", "egg", "nonveg"},
-        }
-        if requested_diet and not allowed_by_profile[requested_diet].issubset(
-                allowed_by_profile[state.verified_profile_constraints.diet]):
-            state.constraint_conflicts.append("diet")
-        state.constraint_conflicts = list(dict.fromkeys(state.constraint_conflicts))
+        state.constraint_conflicts = _detect_diet_conflicts(
+            state.verified_profile_constraints,
+            constraints.request_constraints,
+        )
         if state.constraint_conflicts:
-            intent = IntentOutput(actions=intent.actions, needs_clarification=True,
-                                  clarification_question=("That request conflicts with your verified dietary "
-                                                          "profile constraints. Please clarify how you would "
-                                                          "like Genie to proceed."))
+            intent = IntentOutput(
+                actions=intent.actions,
+                needs_clarification=True,
+                clarification_question=(
+                    "That request conflicts with your verified dietary "
+                    "profile constraints. Please clarify how you would "
+                    "like Genie to proceed."
+                ),
+            )
             state.extracted_intent = intent
         effective = self._effective_constraints(state.verified_profile_constraints,
                                                 constraints.request_constraints)
@@ -880,14 +1012,32 @@ class SupervisorAgent:
         if requested.budget_max is not None:
             budget_values.append(requested.budget_max)
         # Never relax a stricter verified diet (e.g., jain cannot be weakened to veg).
-        diet_strictness = {"jain": 0, "veg": 1, "eggetarian": 2, "nonveg": 3}
         effective_diet = verified.diet
-        if requested.diet and diet_strictness.get(requested.diet, 99) < diet_strictness.get(verified.diet, 0):
-            effective_diet = requested.diet
+        if requested.diet is not None:
+            allowed_verified = DIET_PERMISSIONS.get(verified.diet)
+            allowed_requested = DIET_PERMISSIONS.get(requested.diet)
+            if (
+                allowed_verified is not None
+                and allowed_requested is not None
+                and allowed_requested.issubset(allowed_verified)
+            ):
+                effective_diet = requested.diet
+        allergens: list[str] = []
+        seen_allergens: set[str] = set()
+        for item in (*verified.allergens, *requested.allergens):
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key not in seen_allergens:
+                seen_allergens.add(key)
+                allergens.append(cleaned)
         return RequestConstraints(
             budget_max=min(budget_values),
             diet=effective_diet,
-            allergens=list(dict.fromkeys([*verified.allergens, *requested.allergens])),
+            allergens=allergens,
             city=requested.city or verified.city,
             delivery_lat=requested.delivery_lat,
             delivery_lng=requested.delivery_lng)
@@ -913,4 +1063,3 @@ class SupervisorAgent:
         for action in actions:
             selected.update(mapping[action])
         return sorted(selected)
-

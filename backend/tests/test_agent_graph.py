@@ -10,7 +10,8 @@ from app.services.agent_graph import (
     IntentAgent, IntentInput, IntentOutput, MemoryAgent, MemoryInput, OrderCoordinatorAgent,
     OrderCoordinatorInput, RecommendationAgent, RecommendationInput,
     SafetyReviewAgent, SafetyReviewInput, SupervisorAgent,
-    VerifiedProfileConstraints,
+    VerifiedProfileConstraints, RequestConstraints, ConstraintAgent,
+    _normalize_diet, _detect_diet_conflicts, _groq_compatible_schema,
 )
 
 
@@ -242,6 +243,106 @@ def test_effective_constraints_never_relax_jain_to_veg():
     assert effective.diet == "jain"
     assert effective.budget_max == 300
     assert set(effective.allergens) == {"peanut", "dairy"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "normalized"),
+    [
+        ("JAIN", "jain"),
+        ("Vegetarian", "veg"),
+        ("Pure-Veg", "veg"),
+        ("Eggetarian", "eggetarian"),
+        ("Ovo Vegetarian", "eggetarian"),
+        ("Non-Veg", "nonveg"),
+        ("NONE", None),
+        ("null", None),
+        ("", None),
+        (None, None),
+        ("pescatarian", None),
+        (42, None),
+    ],
+)
+def test_diet_normalization_handles_synonyms_case_and_unknown_values(raw, normalized):
+    assert _normalize_diet(raw) == normalized
+
+
+@pytest.mark.parametrize(
+    ("verified_diet", "requested_diet", "conflicts"),
+    [
+        ("jain", "veg", ["diet"]),
+        ("veg", "jain", []),
+        ("jain", "nonveg", ["diet"]),
+        ("veg", "nonveg", ["diet"]),
+        ("eggetarian", "veg", []),
+        ("veg", "jain friendly", ["diet"] if False else []),
+    ],
+)
+def test_diet_strengthening_and_weakening_rules(verified_diet, requested_diet, conflicts):
+    verified = VerifiedProfileConstraints(
+        diet=verified_diet, allergens=("peanut",), city="Bengaluru", budget=500)
+    requested = RequestConstraints(diet=_normalize_diet(requested_diet))
+    assert _detect_diet_conflicts(verified, requested) == conflicts
+
+
+def test_constraint_normalization_rejects_unknown_and_preserves_allergens():
+    normalized = ConstraintAgent.normalize_output({
+        "request_constraints": {"diet": "Pescatarian", "allergens": ["Peanut", "peanut", "Dairy"]},
+        "conflicts_with_verified_profile": [],
+    })
+    assert normalized["request_constraints"]["diet"] is None
+    assert normalized["request_constraints"]["allergens"] == ["Peanut", "peanut", "Dairy"]
+
+    verified = VerifiedProfileConstraints(
+        diet="veg", allergens=("Peanut", "DAIRY"), city="Bengaluru", budget=500)
+    effective = SupervisorAgent._effective_constraints(
+        verified,
+        RequestConstraints(diet=_normalize_diet(" Vegetarian "), allergens=["peanut"], city="Mumbai", budget_max=600),
+    )
+    assert effective.diet == "veg"
+    assert effective.city == "Mumbai"
+    assert {item.casefold() for item in effective.allergens} == {"peanut", "dairy"}
+
+
+def test_groq_schema_conversion_is_recursive_and_preserves_constraints():
+    schema = {
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "enum": ["Bengaluru", "Mumbai"]},
+                    "postal": {"type": ["string", "null"], "pattern": r"^[0-9]+$"},
+                },
+                "required": ["city"],
+            }
+        },
+        "type": "object",
+        "properties": {
+            "address": {"$ref": "#/$defs/Address"},
+            "items": {
+                "type": "array",
+                "items": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["a", "b"]},
+                        {"type": "null"},
+                    ]
+                },
+            },
+            "choice": {
+                "oneOf": [
+                    {"type": "integer", "minimum": 1},
+                    {"type": "string", "enum": ["other"]},
+                ]
+            },
+        },
+        "required": ["address"],
+    }
+    converted = _groq_compatible_schema(schema)
+    assert "$defs" not in converted
+    assert converted["properties"]["address"]["properties"]["city"]["enum"] == ["Bengaluru", "Mumbai"]
+    assert converted["properties"]["address"]["required"] == ["city"]
+    assert converted["properties"]["items"]["items"]["type"] == ["string", "null"]
+    assert converted["properties"]["items"]["items"]["enum"] == ["a", "b", None]
+    assert len(converted["properties"]["choice"]["oneOf"]) == 2
 
 
 def test_safety_review_detects_prompt_injection_missing_allergens_and_conflicts():
