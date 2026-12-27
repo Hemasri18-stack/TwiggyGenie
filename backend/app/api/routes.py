@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import current_user_id, get_order_authorization
+from app.api.deps import current_user_claims, current_user_id
 from app.core.config import get_settings
 from app.database.session import get_db
 from app.models.catalog import Dish, Restaurant
@@ -130,16 +130,17 @@ def order_preview(body: DeliveryLocation | None = None, user_id: str = Depends(c
 
 @router.post("/orders", status_code=201)
 def place_order(body: OrderCreate, user_id: str = Depends(current_user_id),
-                authorization: commerce.OrderAuthorizationService = Depends(get_order_authorization),
+                claims: dict = Depends(current_user_claims),
                 db: Session = Depends(get_db)):
     settings = get_settings()
     try:
         delivery = body.delivery.model_dump() if body.delivery else None
-        commerce.consume_confirmation(db, user_id, body.confirmation_id, delivery,
+        confirmed_snapshot = commerce.consume_confirmation(db, user_id, body.confirmation_id, delivery,
                                      settings.travel_speed_kmh, settings.travel_buffer_minutes)
         order = commerce.place_order(db, user_id, delivery,
                                      settings.travel_speed_kmh, settings.travel_buffer_minutes,
-                                     authorization, body.idempotency_key)
+                                     commerce.ProfileOrderAuthorizationService(claims.get("profile")),
+                                     body.idempotency_key, confirmed_snapshot=confirmed_snapshot)
         db.commit()
         return commerce.order_view(order)
     except commerce.CommerceError as exc:

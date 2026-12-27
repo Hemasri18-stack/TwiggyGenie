@@ -1,45 +1,61 @@
 # API Contract
 
-Commerce base path: `/api/v1`; evaluation token endpoint: `POST /api/eval/token`, accepting `{diet,allergens,city,budget}` and returning `{token}`. Diet is veg/jain/eggetarian/nonveg. The endpoint returns a fresh signed bearer token when a 32-byte signing secret is configured. All commerce routes require `Authorization: Bearer <token>`; `X-User-ID` is never trusted.
+Commerce base path: `/api/v1`; evaluation token endpoint: `POST /api/eval/token`, accepting `{diet, allergens, city, budget}` (`diet` in `veg`, `jain`, `eggetarian`, `nonveg`) and returning `{token}`. All commerce and agent routes require `Authorization: Bearer <token>`; `X-User-ID` is never trusted.
+
+## Health
+
+| Method and path | Response |
+|---|---|
+| `GET /health` | `{"status": "ok"}` |
 
 ## Catalog
 
 | Method and path | Parameters/body | Response and errors |
 |---|---|---|
-| GET `/restaurants` | Optional `q`, `city`, `cuisine`, `is_open`, `max_price_band` (1–4), `budget` (INR), `sort_by` (`id`, `name`, `rating`, `price_band`), `descending`, `limit` (1–100), `offset` | Page of actual restaurant fields; budget requires at least one dish at or below the amount; 422 on invalid query |
-| GET `/restaurants/{restaurant_id}` | Path ID | Restaurant record; 404 if absent |
-| GET `/restaurants/{restaurant_id}/menu` | Path ID | Dish records; 404 if restaurant absent |
-| GET `/dishes` | Optional `q`, `restaurant_id`, `max_price`, `veg_type`, `jain_friendly`, `allergen_free`, `available`, `cuisine`, `limit`, `offset` | Page of dish records. Allergen filter excludes unknown metadata; `available` follows restaurant `is_open`; 422 on invalid query |
-| GET `/dishes/{dish_id}` | Path ID | Dish record; 404 if absent |
+| `GET /api/v1/restaurants` | Optional `q`, `city`, `cuisine`, `is_open`, `max_price_band` (1–4), `budget` (INR), `sort_by` (`id`, `name`, `rating`, `price_band`), `descending`, `limit` (1–100), `offset` | Page `{items, total, limit, offset}`; budget requires at least one dish at or below the amount; 422 on invalid query |
+| `GET /api/v1/restaurants/{restaurant_id}` | Path ID | Restaurant record; 404 if absent |
+| `GET /api/v1/restaurants/{restaurant_id}/menu` | Path ID | Array of dish records; 404 if restaurant absent |
+| `GET /api/v1/dishes` | Optional `q`, `restaurant_id`, `max_price`, `veg_type`, `jain_friendly`, `allergen_free`, `available`, `cuisine`, `limit`, `offset` | Page of dish records. `allergen_free` excludes `null`/unknown metadata; `available` follows restaurant `is_open` |
+| `GET /api/v1/dishes/{dish_id}` | Path ID | Dish record; 404 if absent |
 
 ## Cart (authenticated)
 
 | Method and path | Body | Response and errors |
 |---|---|---|
-| GET `/cart` | None | Cart with current prices, item subtotals, zero fees, total |
-| POST `/cart/items` | `{ "dish_id": "D0001", "quantity": 1 }` | Updated cart; 404 dish missing; 409 restaurant closed or mixed restaurant; 422 invalid quantity |
-| PATCH `/cart/items/{dish_id}` | `{ "quantity": 2 }` | Updated cart; 404 item absent; 422 invalid quantity |
-| DELETE `/cart/items/{dish_id}` | None | Updated cart |
-| DELETE `/cart` | None | Empty cart |
+| `GET /api/v1/cart` | None | `{restaurant_id, items, subtotal, fees, total}` (fees are `"0.00"`) |
+| `POST /api/v1/cart/items` | `{"dish_id": "D0001", "quantity": 1}` | Updated cart; 404 dish missing; 409 restaurant closed or mixed restaurant; 422 invalid quantity (1–99) |
+| `PATCH /api/v1/cart/items/{dish_id}` | `{"quantity": 2}` | Updated cart; 404 item absent; 422 invalid quantity |
+| `DELETE /api/v1/cart/items/{dish_id}` | None | Updated cart |
+| `DELETE /api/v1/cart` | None | Empty cart |
 
 ## Orders (authenticated)
 
 | Method and path | Body | Response and errors |
 |---|---|---|
-| POST `/orders/preview` | Optional `{ "lat": 12.9, "lng": 77.6 }` | Preview plus short-lived `confirmation_id`; 409 empty cart/unavailable restaurant |
-| POST `/orders` | `confirmation_id`, optional delivery and `idempotency_key` | Order snapshot; 503 until Part 4 authorization hook is configured; confirmation is user/cart/delivery bound, expiring, and single use |
-| GET `/orders` | None | Current user's orders |
-| GET `/orders/{order_id}` | None | User-scoped order and history; 404 absent or other owner |
-| POST `/orders/{order_id}/cancel` | None | Cancelled order if current status is PLACED or ACCEPTED; 404 owner mismatch; 409 invalid transition |
+| `POST /api/v1/orders/preview` | Optional `{"lat": 12.9, "lng": 77.6}` | Preview plus short-lived `confirmation_id`; 409 empty cart / unavailable restaurant |
+| `POST /api/v1/orders` | `{"confirmation_id": "...", "delivery": ..., "idempotency_key": ...}` | 201 order snapshot after verified-profile policy authorization; 403 policy denied (rolled back); 409 invalid/expired/replayed/changed snapshot |
+| `GET /api/v1/orders` | None | Current user's orders |
+| `GET /api/v1/orders/{order_id}` | None | User-scoped order and status history; 404 absent or other owner |
+| `POST /api/v1/orders/{order_id}/cancel` | None | Cancelled order if status is `PLACED` or `ACCEPTED`; 404 owner mismatch; 409 invalid transition |
 
-Example:
+## Agent (authenticated)
 
-```http
-POST /api/v1/cart/items
-X-User-ID: dev-user
-Content-Type: application/json
+All agent endpoints require the same signed bearer token. The session subject and dietary profile come exclusively from verified token claims.
 
-{"dish_id":"D0001","quantity":2}
+| Method and path | Body | Response |
+|---|---|---|
+| `POST /api/v1/agent/sessions` | None | `201 {"session_id": "..."}` |
+| `POST /api/v1/agent/sessions/{session_id}/messages` | `{"message": "..."}` | `{"session_id", "response", "trace", "agent_trace", "safety_findings", "usage", "preview", "cart", "pending_confirmation_id"}` |
+| `POST /api/v1/agent/sessions/{session_id}/confirm` | `{"confirmation_id": "..."}` | Places only the current session's explicitly confirmed preview via authenticated MCP `place_order`; returns order, trace, refreshed cart, and cleared preview. 409 if confirmation does not match or backend policy rejects. |
+
+`agent_trace` lists each specialist executed during the turn (`agent`, `status`, `duration_ms`, `error`, `usage`). `safety_findings` contains advisory findings from `SafetyReviewAgent` (e.g., detected prompt injection, missing allergen metadata, dietary/budget conflicts). `usage` includes provider-reported token usage from both supervisor and specialist LLM calls.
+
+## Error Format
+
+All application errors return JSON:
+
+```json
+{"error": {"detail": "...", "code": "commerce_error|http_error|validation_error"}}
 ```
 
-Order placement additionally requires a valid preview confirmation. The order authorization service intentionally rejects placement until Part 4 provides a real policy implementation.
+Agent provider failures return sanitized messages with HTTP `429` (rate limit), `502` (provider/auth/network/MCP), `503` (unconfigured), or `504` (timeout). Provider keys and raw private error bodies are never returned.

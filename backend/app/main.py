@@ -7,12 +7,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import models  # noqa: F401
+from app.api.agent_routes import router as agent_router
 from app.api.routes import eval_router, router
 from app.core.config import get_settings
 from app.database.base import Base
 from app.database.session import engine
 from app.mcp_server import create_mcp_server, register_tools
 from app.services.commerce import CommerceError
+from app.services.agent import GenieAgent
 
 settings = get_settings()
 
@@ -33,7 +35,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.cors_origin_list,
             allow_credentials=True,
-            allow_methods=["GET", "POST", "PATCH", "DELETE"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Content-Type", "Authorization"],
         )
 
@@ -57,9 +59,11 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     application.include_router(router)
+    application.include_router(agent_router)
     application.include_router(eval_router)
     application.mount("/mcp", mcp.streamable_http_app())
     application.state.mcp = mcp
+    application.state.genie_agent = GenieAgent(settings)
     return application
 
 

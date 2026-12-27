@@ -51,6 +51,14 @@ def _identity() -> str:
     return token.subject
 
 
+def _profile() -> dict | None:
+    token = get_access_token()
+    if token is None or not isinstance(token.claims, dict):
+        return None
+    profile = token.claims.get("profile")
+    return profile if isinstance(profile, dict) else None
+
+
 def _run(fn):
     with SessionLocal() as db:
         try:
@@ -74,7 +82,11 @@ def search_restaurants(query: str | None = None, city: str | None = None, cuisin
     def op(db):
         rows, total = catalog.search_restaurants(db, q=query, city=city, cuisine=cuisine, is_open=is_open,
                                    max_budget=budget, limit=limit, offset=offset)
-        return {"items": rows, "total": total, "limit": limit, "offset": offset}
+        items = [{"id": r.id, "name": r.name, "city": r.city, "cuisine": r.cuisine,
+                  "description": r.description, "lat": r.lat, "lng": r.lng,
+                  "rating": r.rating, "open_hours": r.open_hours,
+                  "is_open": r.is_open, "price_band": r.price_band} for r in rows]
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
     return _run(op)
 
 
@@ -125,15 +137,16 @@ def place_order(confirmation_id: str,
                 lat: Annotated[float | None, __import__("pydantic").Field(ge=-90, le=90)] = None,
                 lng: Annotated[float | None, __import__("pydantic").Field(ge=-180, le=180)] = None) -> dict[str, Any]:
     """Attempt placement with a valid confirmation; Part 4 authorization remains mandatory."""
-    user = _identity(); settings = get_settings()
+    user = _identity(); profile = _profile(); settings = get_settings()
     if (lat is None) != (lng is None): raise ValueError("lat and lng must be supplied together")
     delivery = {"lat": lat, "lng": lng} if lat is not None else None
-    from app.api.deps import get_order_authorization
     def op(db):
-        commerce.consume_confirmation(db, user, confirmation_id, delivery, settings.travel_speed_kmh,
+        confirmed_snapshot = commerce.consume_confirmation(db, user, confirmation_id, delivery, settings.travel_speed_kmh,
                                       settings.travel_buffer_minutes)
         order = commerce.place_order(db, user, delivery, settings.travel_speed_kmh,
-                                     settings.travel_buffer_minutes, get_order_authorization())
+                                     settings.travel_buffer_minutes,
+                                     commerce.ProfileOrderAuthorizationService(profile),
+                                     confirmed_snapshot=confirmed_snapshot)
         return commerce.order_view(order)
     return _run(op)
 

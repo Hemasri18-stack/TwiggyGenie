@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from app.models.catalog import Restaurant
 from app.models.commerce import Cart, Order
 from app.services.commerce import CommerceError, OrderAuthorizationService, add_item, cart_view, haversine_km, place_order, transition_order
 from conftest import bearer_headers
@@ -33,6 +34,79 @@ def test_cart_decimal_total_and_user_isolation(client):
     assert client.post("/api/v1/cart/items", headers=bob_headers,
                        json={"dish_id": "D1", "quantity": 1}).status_code == 200
     assert client.get("/api/v1/cart", headers=headers).json()["items"][0]["dish_id"] == "D2"
+
+
+def test_add_cart_item_response_matches_immediate_cart_get(client):
+    headers = bearer_headers(client)
+
+    added = client.post("/api/v1/cart/items", headers=headers,
+                        json={"dish_id": "D1", "quantity": 2})
+    assert added.status_code == 200
+    assert added.json()["items"] == [{
+        "dish_id": "D1",
+        "name": "Dosa",
+        "quantity": 2,
+        "unit_price": "100.00",
+        "subtotal": "200.00",
+    }]
+    assert added.json()["subtotal"] == "200.00"
+    assert added.json()["total"] == "200.00"
+
+    current = client.get("/api/v1/cart", headers=headers)
+    assert current.status_code == 200
+    assert current.json() == added.json()
+
+
+def test_same_restaurant_cart_keeps_distinct_lines_and_quantities(client, session_factory):
+    headers = bearer_headers(client)
+    with session_factory.begin() as session:
+        session.get(Restaurant, "R2").is_open = True
+
+    first = client.post("/api/v1/cart/items", headers=headers,
+                        json={"dish_id": "D1", "quantity": 1})
+    assert first.status_code == 200
+    assert [(item["dish_id"], item["quantity"]) for item in first.json()["items"]] == [("D1", 1)]
+
+    second = client.post("/api/v1/cart/items", headers=headers,
+                         json={"dish_id": "D2", "quantity": 1})
+    assert second.status_code == 200
+    assert [(item["dish_id"], item["quantity"], item["unit_price"], item["subtotal"])
+            for item in second.json()["items"]] == [
+                ("D1", 1, "100.00", "100.00"),
+                ("D2", 1, "120.50", "120.50"),
+            ]
+    assert second.json()["subtotal"] == "220.50"
+    assert second.json()["total"] == "220.50"
+
+    repeated = client.post("/api/v1/cart/items", headers=headers,
+                           json={"dish_id": "D1", "quantity": 1})
+    assert repeated.status_code == 200
+    assert [(item["dish_id"], item["quantity"]) for item in repeated.json()["items"]] == [
+        ("D1", 2), ("D2", 1),
+    ]
+    assert repeated.json()["items"][0]["subtotal"] == "200.00"
+    assert repeated.json()["subtotal"] == "320.50"
+    assert repeated.json()["total"] == "320.50"
+
+    updated = client.patch("/api/v1/cart/items/D2", headers=headers, json={"quantity": 3})
+    assert updated.status_code == 200
+    assert [(item["dish_id"], item["quantity"]) for item in updated.json()["items"]] == [
+        ("D1", 2), ("D2", 3),
+    ]
+    assert updated.json()["subtotal"] == "561.50"
+    assert updated.json()["total"] == "561.50"
+
+    removed = client.delete("/api/v1/cart/items/D1", headers=headers)
+    assert removed.status_code == 200
+    assert [(item["dish_id"], item["quantity"]) for item in removed.json()["items"]] == [("D2", 3)]
+    assert removed.json()["subtotal"] == "361.50"
+
+    # D3 belongs to another restaurant that is open in this test, isolating the
+    # single-restaurant rule from the closed-restaurant guard.
+    rejected = client.post("/api/v1/cart/items", headers=headers,
+                           json={"dish_id": "D3", "quantity": 1})
+    assert rejected.status_code == 409
+    assert client.get("/api/v1/cart", headers=headers).json() == removed.json()
 
 
 def test_cart_rejects_closed_and_cross_restaurant(client):
@@ -69,8 +143,10 @@ def test_haversine_zero_distance():
 def test_order_authorization_hook_blocks_default(session_factory):
     with session_factory.begin() as session:
         add_item(session, "alice", "D1", 1)
+        from app.services.commerce import create_confirmation
+        snapshot, _ = create_confirmation(session, "alice", None, 20, 5, 300)
         try:
-            place_order(session, "alice", None, 20, 5, OrderAuthorizationService())
+            place_order(session, "alice", None, 20, 5, OrderAuthorizationService(), confirmed_snapshot=snapshot)
         except CommerceError as exc:
             assert exc.status_code == 503
         else:
@@ -84,7 +160,9 @@ def test_order_transitions_and_owner_scope(session_factory):
 
     with session_factory.begin() as session:
         add_item(session, "alice", "D1", 1)
-        order = place_order(session, "alice", None, 20, 5, Allow())
+        from app.services.commerce import create_confirmation
+        snapshot, _ = create_confirmation(session, "alice", None, 20, 5, 300)
+        order = place_order(session, "alice", None, 20, 5, Allow(), confirmed_snapshot=snapshot)
         order_id = order.id
     with session_factory.begin() as session:
         try:

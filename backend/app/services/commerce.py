@@ -81,6 +81,10 @@ def add_item(session: Session, user_id: str, dish_id: str, quantity: int) -> Car
     else:
         session.add(CartItem(cart_id=cart.id, dish_id=dish_id, quantity=quantity))
     session.flush()
+    # get_cart may have loaded the empty relationship before the new CartItem
+    # was flushed. Expire it so cart_view reads the committed-to-this-session
+    # collection instead of serializing that stale identity-map value.
+    session.expire(cart, ["items"])
     return get_cart(session, user_id)
 
 
@@ -127,12 +131,15 @@ def preview(session: Session, user_id: str, delivery: dict | None, speed_kmh: fl
 
 def cart_snapshot(session: Session, user_id: str, delivery: dict | None, speed_kmh: float, buffer: int) -> tuple[dict, str]:
     data = preview(session, user_id, delivery, speed_kmh, buffer)
+    return data, snapshot_digest(data, delivery)
+
+
+def snapshot_digest(data: dict, delivery: dict | None) -> str:
     normalized = {"restaurant_id": data["restaurant_id"], "items": sorted(data["items"], key=lambda x: x["dish_id"]),
                   "subtotal": data["subtotal"], "fees": data["fees"], "total": data["total"],
                   "prep_minutes": data["prep_minutes"], "travel_minutes": data["travel_minutes"],
                   "eta_minutes": data["eta_minutes"], "delivery": delivery}
-    digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return data, digest
+    return hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def create_confirmation(session: Session, user_id: str, delivery: dict | None, speed_kmh: float, buffer: int,
@@ -208,15 +215,65 @@ class OrderAuthorizationService:
         raise CommerceError("Order authorization integration is not configured.", 503)
 
 
+class ProfileOrderAuthorizationService(OrderAuthorizationService):
+    """Deterministic, fail-closed checks using only verified token profile and dish fields."""
+    allowed_types = {"veg": {"veg"}, "jain": {"veg"},
+                     "eggetarian": {"veg", "egg"}, "nonveg": {"veg", "egg", "nonveg"}}
+
+    def __init__(self, profile: dict | None):
+        self.profile = profile
+
+    def authorize(self, user_id: str, preview_data: dict, authorization_context: dict | None = None) -> None:
+        profile = self.profile
+        if not isinstance(profile, dict):
+            raise CommerceError("Verified dietary profile is unavailable.", 403)
+        diet, budget, allergens = profile.get("diet"), profile.get("budget"), profile.get("allergens")
+        if not isinstance(diet, str) or diet not in self.allowed_types or not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
+            raise CommerceError("Dietary profile is invalid or incomplete.", 403)
+        if not isinstance(allergens, list) or not all(isinstance(item, str) and item.strip() for item in allergens):
+            raise CommerceError("Allergen profile is invalid or incomplete.", 403)
+        if Decimal(preview_data["total"]) > Decimal(budget):
+            raise CommerceError("Order total exceeds the profile budget.", 403)
+        dishes = (authorization_context or {}).get("dishes")
+        if not isinstance(dishes, list) or len(dishes) != len(preview_data.get("items", [])):
+            raise CommerceError("Dish safety data is unavailable.", 403)
+        avoided = {item.strip().casefold() for item in allergens}
+        for dish in dishes:
+            veg_type = dish.veg_type
+            if not isinstance(veg_type, str) or veg_type not in {"veg", "egg", "nonveg"}:
+                raise CommerceError("Dish dietary information is unavailable.", 403)
+            if veg_type not in self.allowed_types[diet]:
+                raise CommerceError("Cart contains a dish incompatible with the dietary profile.", 403)
+            if diet == "jain" and (veg_type != "veg" or dish.jain_friendly is not True):
+                raise CommerceError("Cart contains a dish incompatible with the Jain profile.", 403)
+            if dish.allergens is None or not isinstance(dish.allergens, list) or not all(
+                    isinstance(item, str) and item.strip() for item in dish.allergens):
+                raise CommerceError("Dish allergen information is unavailable.", 403)
+            present = {item.strip().casefold() for item in dish.allergens}
+            if present & avoided:
+                raise CommerceError("Cart contains an allergen listed in the profile.", 403)
+
+
 def place_order(session: Session, user_id: str, delivery: dict | None, speed_kmh: float, buffer: int,
-                authorization: OrderAuthorizationService, idempotency_key: str | None = None) -> Order:
+                authorization: OrderAuthorizationService, idempotency_key: str | None = None,
+                authorization_context: dict | None = None, confirmed_snapshot: dict | None = None) -> Order:
     if idempotency_key:
         existing = session.scalar(select(Order).where(Order.user_id == user_id, Order.idempotency_key == idempotency_key))
         if existing:
             return existing
-    data = preview(session, user_id, delivery, speed_kmh, buffer)
-    authorization.authorize(user_id, data)
+    # On PostgreSQL/MySQL, lock the cart row through snapshot validation and order creation.
+    if session.bind is not None and session.bind.dialect.name != "sqlite":
+        session.scalar(select(Cart.id).where(Cart.user_id == user_id).with_for_update())
+    data, current_digest = cart_snapshot(session, user_id, delivery, speed_kmh, buffer)
+    if confirmed_snapshot is None or snapshot_digest(confirmed_snapshot, delivery) != current_digest:
+        raise CommerceError("Order confirmation snapshot is missing or no longer matches the cart.", 409)
     cart = get_cart(session, user_id)
+    dishes = [session.get(Dish, line["dish_id"]) for line in data["items"]]
+    if any(dish is None for dish in dishes):
+        raise CommerceError("Dish safety data is unavailable.", 403)
+    context = {**(authorization_context or {}), "dishes": dishes}
+    # Final policy check occurs after snapshot validation and immediately before order creation.
+    authorization.authorize(user_id, data, context)
     order = Order(id=str(uuid4()), user_id=user_id, restaurant_id=cart.restaurant_id, status="PLACED",
                   idempotency_key=idempotency_key, subtotal=Decimal(data["subtotal"]), fees=ZERO,
                   total=Decimal(data["total"]), eta_minutes=data["eta_minutes"],

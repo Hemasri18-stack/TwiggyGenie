@@ -133,7 +133,10 @@ def test_confirmation_bound_to_cart_and_fails_closed(client):
     assert client.get("/api/v1/orders", headers=headers).json() == []
 
 
-def test_confirmation_reaches_default_deny_authorizer(client):
+def test_confirmation_reaches_profile_safety_authorizer(client, session_factory):
+    from app.models.catalog import Dish
+    with session_factory.begin() as db:
+        db.get(Dish, "D1").allergens = []
     headers, _ = auth(client)
     client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D1", "quantity": 1})
     preview_response = client.post("/api/v1/orders/preview", headers=headers)
@@ -141,10 +144,10 @@ def test_confirmation_reaches_default_deny_authorizer(client):
     preview = preview_response.json()
     response = client.post("/api/v1/orders", headers=headers,
                            json={"confirmation_id": preview["confirmation_id"]})
-    assert response.status_code == 503
-    assert "authorization integration is not configured" in response.text.lower()
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "PLACED"
     assert "TypeError" not in response.text
-    assert client.get("/api/v1/orders", headers=headers).json() == []
+    assert len(client.get("/api/v1/orders", headers=headers).json()) == 1
 
 
 def test_catalog_details_and_menu(client):
@@ -165,13 +168,18 @@ def test_mcp_endpoint_requires_auth(client):
 
 @__import__("pytest").mark.anyio
 async def test_mcp_streamable_initialization_and_tool_discovery(client):
+    import base64
+    import hashlib
+    import hmac
+    import json
     import httpx
     import uvicorn
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
-    from app.api.routes import eval_router, router
+    from app.core.config import get_settings
     from app.database.session import get_db
     from app.main import create_app
+    from app.services.identity import verify_token
 
     mcp_app = create_app()
 
@@ -197,6 +205,32 @@ async def test_mcp_streamable_initialization_and_tool_discovery(client):
                 "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500})
             assert token_response.status_code == 200, token_response.text
             token = token_response.json()["token"]
+            claims = verify_token(token)
+            assert claims["profile"] == {
+                "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500,
+            }
+
+            initialize_payload = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                  "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                                             "clientInfo": {"name": "auth-test", "version": "1"}}}
+            missing = await public_client.post("/mcp/", json=initialize_payload)
+            invalid = await public_client.post("/mcp/", json=initialize_payload,
+                                               headers={"Authorization": "Bearer invalid"})
+
+            payload_part, _ = token.split(".", 1)
+            expired_claims = json.loads(base64.urlsafe_b64decode(
+                payload_part + "=" * (-len(payload_part) % 4)))
+            expired_claims["exp"] = int(time.time()) - 1
+            encoded_claims = base64.urlsafe_b64encode(json.dumps(
+                expired_claims, separators=(",", ":"), sort_keys=True).encode()).rstrip(b"=").decode()
+            signature = hmac.new(get_settings().token_signing_secret.encode(), encoded_claims.encode(),
+                                 hashlib.sha256).digest()
+            expired_token = encoded_claims + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
+            expired = await public_client.post("/mcp/", json=initialize_payload,
+                                               headers={"Authorization": f"Bearer {expired_token}"})
+            assert missing.status_code == 401
+            assert invalid.status_code == 401
+            assert expired.status_code == 401
         headers = {"Authorization": f"Bearer {token}"}
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers=headers) as http_client:
             async with streamable_http_client(f"http://127.0.0.1:{port}/mcp/", http_client=http_client) as (read, write, _):
@@ -206,13 +240,46 @@ async def test_mcp_streamable_initialization_and_tool_discovery(client):
                     names = {tool.name for tool in tools.tools}
                     assert names == {"search_restaurants", "get_menu", "add_to_cart", "view_cart",
                                      "preview_order", "place_order", "track_order", "cancel_order"}
+                    assert all("user_id" not in tool.inputSchema.get("properties", {}) for tool in tools.tools)
+                    search_res = await session.call_tool("search_restaurants", {"city": "Pune", "limit": 5})
+                    assert not search_res.isError
+                    search_text = search_res.content[0].text
+                    parsed_search = json.loads(search_text)
+                    assert parsed_search["total"] == 2
+                    assert parsed_search["items"][0]["id"] == "R1"
+                    assert parsed_search["items"][0]["name"] == "Cafe"
                     result = await session.call_tool("add_to_cart", {"dish_id": "D1", "quantity": 1})
                     assert not result.isError
+                    own_cart = await session.call_tool("view_cart", {})
+                    assert not own_cart.isError
                     cart_response = await http_client.get("/api/v1/cart")
                     assert cart_response.status_code == 200
                     cart = cart_response.json()
                     assert cart["items"][0]["dish_id"] == "D1"
                     assert (await session.call_tool("add_to_cart", {"dish_id":"D1", "quantity":0})).isError
+
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as second_public_client:
+            second_token_response = await second_public_client.post("/api/eval/token", json={
+                "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500})
+            assert second_token_response.status_code == 200, second_token_response.text
+            second_token = second_token_response.json()["token"]
+        assert verify_token(second_token)["sub"] != claims["sub"]
+        second_headers = {"Authorization": f"Bearer {second_token}"}
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers=second_headers) as second_http:
+            async with streamable_http_client(f"http://127.0.0.1:{port}/mcp/", http_client=second_http) as (read, write, _):
+                async with ClientSession(read, write) as second_session:
+                    await second_session.initialize()
+                    second_result = await second_session.call_tool(
+                        "add_to_cart", {"dish_id": "D2", "quantity": 1})
+                    assert not second_result.isError
+                    second_cart = await second_session.call_tool("view_cart", {})
+                    assert not second_cart.isError
+            first_cart = await second_http.get("/api/v1/cart", headers=headers)
+            second_cart_response = await second_http.get("/api/v1/cart")
+            assert first_cart.status_code == 200
+            assert second_cart_response.status_code == 200
+            assert [(item["dish_id"], item["quantity"]) for item in first_cart.json()["items"]] == [("D1", 1)]
+            assert [(item["dish_id"], item["quantity"]) for item in second_cart_response.json()["items"]] == [("D2", 1)]
     finally:
         server.should_exit = True
         thread.join(timeout=10)

@@ -1,94 +1,34 @@
 # Twiggy Genie Project Status
 
-## Roadmap
+## Competition Completion Pass (2026-12-27)
 
-| Part | Responsibility | Status |
-|---|---|---|
-| 1 | Dataset + Commerce API | IN_PROGRESS |
-| 2 | Authenticated MCP server | NOT_STARTED |
-| 3 | Genie AI web application | NOT_STARTED |
-| 4 | Safety engine + transaction guardrails | NOT_STARTED |
-| 5 | Integration + evaluation + deployment | NOT_STARTED |
+### Resolved bugs & improvements
+- **Multi-agent typing bug fixed (`backend/app/services/agent_graph.py`)**: `AgentState.recommendation_results` changed from `list[dict[str, Any]]` to `list[str]` matching `RecommendationOutput.ranked_candidate_ids` (fixed the failing baseline test).
+- **Stricter verified diet preservation**: `_effective_constraints` now enforces `jain < veg < eggetarian < nonveg` so a broader request diet (e.g., `veg`) can never silently relax a stricter verified profile (`jain`).
+- **Genuine specialist execution**: Implemented deterministic post-tool execution on real MCP outputs for `DiscoveryAgent`, `SafetyReviewAgent`, `RecommendationAgent`, `CartAgent`, and `OrderCoordinatorAgent` (zero extra LLM calls per turn). `SafetyReviewAgent` detects prompt injection (e.g. `R023`/`R058`/`R118`), unsupported safety claims, missing allergen metadata, dietary violations, allergen conflicts, and budget violations.
+- **Groq reliability & observability (`backend/app/services/agent.py`)**: Added jittered exponential backoff (with `Retry-After`), transient network retry, error classification (`rate_limit`, `timeout`, `auth_error`, `network_error`, `server_error`, `invalid_response`, `not_configured`), per-call `latency_ms`, specialist LLM token usage propagation, history rollback on failed turns, bounded memory caps (`MAX_SESSIONS=200`), and compact/injection-redacted catalog payloads for the LLM view.
+- **MCP `search_restaurants` serialization bug fixed (`backend/app/mcp_server.py`)**: Serialized SQLAlchemy `Restaurant` ORM objects into plain JSON-serializable dicts (preserving tool name, input schema, and auth).
+- **`ExceptionGroup` propagation fix (`backend/app/services/agent.py`)**: Added `_unwrap_agent_error()` so `AgentError` (403/409/504) raised inside `anyio`/`mcp` task groups is no longer masked as 502.
+- **Non-SQLite row-level cart lock (`backend/app/services/commerce.py`)**: Added `SELECT ... FOR UPDATE` on `Cart` inside `place_order` for PostgreSQL/MySQL dialects.
+- **Frontend fixes (`frontend/src/App.tsx`, `frontend/src/types.ts`)**: Fixed literal `?` glyphs to `★`/`₹`, scoped hero to discover home view, fixed `#discover` anchor, improved dish dietary/spice/allergen display, added profile/sign-out button, reset agent state on re-onboarding/401, expanded order preview with prep/travel/items, and surfaced `Safety review notes` and `Tool & agent activity` panels.
+- **Hygiene & config**: Updated `.gitignore` (`.venv-repaired/`, `.playwright-mcp/`, `node_modules/`, `dist/`, temp eval files); added `frontend/.env.example`.
 
-## Current assignment
+### Verified test results (2026-12-27)
+- Backend full suite (`python -m pytest tests -q`): **89 passed, 2 skipped, 1 warning (19.34s)** — 0 failures.
+- Opt-in live Groq + live MCP tests (`RUN_LIVE_GROQ_TESTS=1 python -m pytest tests/test_agent.py -k groq -q`): **3 passed, 4 deselected, 1 warning (9.11s)**.
+- Frontend: `npm.cmd run build` (0 errors, 237ms), `npm.cmd run lint` (0 warnings, 0 errors), `npm.cmd test` (4/4 passed).
+- Evaluation (`backend/scripts/run_evaluation.py`):
+  - Deterministic (scripted LLM + real MCP + real 120/3,000 catalog): **28/28 passed (100%)**, 0% constraint violations, 0% safety violations.
+  - Live Groq (`openai/gpt-oss-120b`) + real MCP (10 cases): **8/10 passed (80%)**, 0% constraint violations, 0% safety violations, 17,628 tokens (11,959 prompt + 5,669 completion); `E01` failed with Groq HTTP 400 -> 502, `E02` hit Groq HTTP 429 after retry exhaustion.
 
-Part 1 and Part 2 are IN_PROGRESS. User supplied verification (2026-12-25): Python 3.11.3 environment, installed dependencies and pip check, 12 backend tests, health/API smoke checks, and 120 restaurant / 3,000 dish import. This execution context could not start `.venv`; no local rerun is claimed. New implementation and tests below are unverified.
+### Secret scan
+- Full Git history scanned: 0 Groq/OpenAI/GitHub/AWS/private-key patterns found; only `backend/.env.example` ever committed.
 
-## Initial baseline
-
-- Workspace: `E:\TWIGGY GENIE`.
-- Recursive inventory contained no project files or subdirectories.
-- `git status --short --branch` reported this directory is not a Git repository.
-- No source, dependency, configuration, documentation, or test files existed to preserve.
-- No Git branch or working-tree status is available.
-- Baseline was recorded before creating implementation directories.
-
-## Completed
-
-- [x] Stage 1: workspace inventory and baseline.
-- [x] Initial project status tracking.
-- [x] Recorded dataset acquisition findings and deferred integration boundaries.
-
-## In progress
-
-- [x] Stage 2: inspect provided extracted dataset and record findings. (Original ZIP is not present, so archive preservation/checksum remains unavailable.)
-
-## Pending
-
-- [x] Stage 3: initial architecture and database design documented.
-- [x] Initial dataset importer, catalog/commerce services, API routes, and test cases implemented (not yet runtime-verified).
-- [ ] Stages 4–14: run/import, fix implementation, verify tests, and finish docs/handoff.
-
-## Blockers
-
-- Current tool execution cannot start `.venv` (reports “No Python at …”), despite the user independently verifying it works in Windows CMD. Do not modify the environment.
-- Newly added MCP SDK dependency and Streamable HTTP wiring require runtime verification.
-- Original ZIP is not present, although the extracted dataset files are available and audited.
-
-## Decisions
-
-- A modular Python backend is appropriate because no existing architecture is present.
-- Git was not initialized automatically because no repository existed.
-- No dataset fields or record counts will be assumed before archive inspection.
-
-## Known limitations
-
-- Dataset source files and schema are verified from extracted files; the original ZIP/checksum is unavailable.
-- Application and tests are written but not run. Runtime verification is blocked by the stale `.venv` base interpreter reference.
-- Latest reported test collection defect: `NameError: name 'Float' is not defined` in `backend/app/models/commerce.py`. Corrected by importing SQLAlchemy `Float`; other model imports inspected. Tests were not rerun at the user's request.
-- Alembic migrations, load/concurrency tests, live API smoke tests, and production authentication/Part 4 authorization integration remain pending.
-
-## Test results
-
-- No application tests run. The required interpreter command failed: `No Python at '"C:\Users\Hemasri.S\AppData\Local\Programs\Python\Python311\python.exe"'`.
-- User reported pytest collection failed with missing `Float`; import corrected. Pending user's rerun; no pass is claimed.
-
-## Live API database/import investigation (2026-12-24)
-
-- Effective application setting: no root/backend `.env` exists and this process has no `DATABASE_URL`; config fallback is `sqlite:///./twiggy.db`.
-- The documented application working directory is `backend/`, resolving that URL to `E:\TWIGGY GENIE\backend\twiggy.db`. That file exists (122,880 bytes; timestamp 2026-12-24 00:24 local).
-- Read-only SQLite inspection found all 7 expected tables (`restaurants`, `dishes`, `carts`, `cart_items`, `orders`, `order_items`, `order_status_history`); `restaurants=0`, `dishes=0`, `carts=0`, `cart_items=0`, `orders=0`.
-- Dataset inputs exist at `E:\TWIGGY GENIE\twiggy_genie_v1\restaurants.json` and `dishes.json`.
-- The importer CLI defaults to those inputs via `ROOT / "twiggy_genie_v1"`, and writes `data/import_report.json`. No report file exists. A successful CLI import is therefore not evidenced; the observed configured DB is empty.
-- API startup calls `Base.metadata.create_all()` only; it does not seed records. The importer imports the same `engine` and `SessionLocal` configuration as the API. Both target the same SQLite file only when launched with the same working directory/environment.
-- Finding: zero catalog responses are because the database used by the observed API is schema-initialized but unseeded. The smallest correction is to run the existing importer from `backend/` with the existing dataset path, then verify report and counts. Not run; awaiting user approval.
-- No database, source dataset, authentication, application logic, or importer files were modified during this investigation.
-- Dataset was audited with PowerShell JSON/CSV parsing and checksums; see `docs/DATASET_AUDIT.md`.
-
-## Files created, modified, and deleted
-
-- Created: `PROJECT_STATUS.md` (initial baseline, then updated with blockers).
-- Created: `README.md`, `HANDOFF.md`, `CHANGELOG.md`, `docs/DATASET_AUDIT.md`, `docs/DECISIONS.md`.
-- Created directories: `data/original`, `data/source`, `docs`, `backend`.
-- Modified: `docs/DATASET_AUDIT.md` (replaced blocked placeholder with measured findings).
-- Created: initial backend application, models, services, importer, requirements, environment example, and tests; see `backend/`.
-- Created: `docs/API_CONTRACT.md`, `docs/DATABASE_SCHEMA.md`, `docs/ARCHITECTURE.md`.
-- Deleted: none.
-
-## Latest verified Git status
-
-- Not available: `E:\TWIGGY GENIE` is not a Git repository.
-
-## Next action
-
-- From `backend/`, install updated requirements and run the complete test suite; address MCP SDK compatibility and transport/auth integration findings before claiming Part 2 complete.
+### Remaining limitations
+- Live deployment to a cloud host has not been performed (no deployment credentials configured).
+- Agent sessions are process-local in memory.
+- Alembic migrations are not yet generated (uses `create_all()`).
+- Groq developer/free-tier TPM quota causes frequent `Retry-After: 6s` waits during sustained live bursts (limiting live eval batch to 10 cases).
+- 875/3,000 source dishes have blank/unknown allergen metadata (`None` / JSON `'null'`), which fail closed at authorization time by design.
+- Dataset defines no fee schedule (fees remain `0.00`); ETA uses Haversine straight-line distance without live traffic.
+- UI photos use remote Unsplash URLs with CSS fallbacks.

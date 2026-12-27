@@ -1,4 +1,6 @@
 .venv/
+.venv-repaired/
+.playwright-mcp/
 .env
 *.db
 *.sqlite
@@ -6,4 +8,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+node_modules/
+dist/
 data/import_report.json
+data/eval_debug.json
+data/eval_e24.json
